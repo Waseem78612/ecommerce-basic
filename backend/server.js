@@ -2,11 +2,11 @@
 import express from 'express';           // Web framework for Node.js
 import cors from 'cors';                 // Enable CORS for cross-origin requests
 import dotenv from 'dotenv';             // Load environment variables from .env file
+import bcrypt from 'bcrypt';             // For password hashing (ADD THIS)
 import connectDB from './db/database.js'; // Database connection function
 import User from './db/user.js';          // User model/schema
 import Product from './db/product.js';    // Product model/schema
 import jwt from 'jsonwebtoken';           // JWT for authentication tokens
-// import authRoutes from './routes/auth.js'; // (Commented) Alternative route structure
 
 // Load environment variables from .env file
 dotenv.config();
@@ -16,6 +16,9 @@ connectDB();
 
 // JWT secret key - use environment variable or fallback (fallback not recommended for production)
 const jwtKey = process.env.JWT_SECRET || "your_jwt_secret_key";
+
+// Number of salt rounds for bcrypt (higher = more secure but slower)
+const SALT_ROUNDS = 10;
 
 // Initialize Express application
 const app = express();
@@ -39,59 +42,90 @@ app.get("/", (req, res) => {
  * User Registration
  * POST /api/register
  * Body: { username, email, password }
- * Creates new user and returns JWT token
+ * Creates new user with HASHED password and returns JWT token
  */
 app.post('/api/register', async (req, res) => {
-  const { username, email, password } = req.body;
+  try {
+    const { username, email, password } = req.body;
 
-  // Create new user instance from request body
-  const newUser = new User(req.body);
-  let result = await newUser.save();      // Save user to database
-  result = result.toObject();              // Convert to plain object
-  delete result.password;                  // Remove password from response for security
-
-  // Generate JWT token for the new user (expires in 2 hours)
-  jwt.sign({ result }, jwtKey, { expiresIn: "2h" }, (err, token) => {
-    if (err) {
-      res.send({ message: "Error in token generation" });
-    } else {
-      res.send({ result, auth: token });  // Send user data and token
+    // Check if user already exists
+    const existingUser = await User.findOne({ $or: [{ email }, { username }] });
+    if (existingUser) {
+      return res.status(400).send({ message: "User already exists with this email or username" });
     }
-  });
+
+    // ✅ HASH the password before saving to database
+    const hashedPassword = await bcrypt.hash(password, SALT_ROUNDS);
+
+    // Create new user instance with hashed password
+    const newUser = new User({
+      username,
+      email,
+      password: hashedPassword  // Store HASHED password, not plain text!
+    });
+
+    let result = await newUser.save();      // Save user to database
+    result = result.toObject();              // Convert to plain object
+    delete result.password;                  // Remove password from response for security
+
+    // Generate JWT token for the new user (expires in 2 hours)
+    jwt.sign({ result }, jwtKey, { expiresIn: "2h" }, (err, token) => {
+      if (err) {
+        res.status(500).send({ message: "Error in token generation" });
+      } else {
+        res.status(201).send({ result, auth: token });  // Send user data and token
+      }
+    });
+  } catch (error) {
+    console.error("Registration error:", error);
+    res.status(500).send({ message: "Registration failed", error: error.message });
+  }
 });
 
 /**
  * User Login
  * POST /api/login
  * Body: { email, password }
- * Authenticates user and returns JWT token
+ * Authenticates user by comparing password with hashed version and returns JWT token
  */
 app.post('/api/login', async (req, res) => {
   console.log(req.body);  // Debug: log request body
 
   // Validate required fields
   if (req.body.email && req.body.password) {
-    // Find user by email, exclude password from returned data
-    const user = await User.findOne({ email: req.body.email }).select("-password");
+    // ✅ Find user by email (include password field for comparison)
+    const user = await User.findOne({ email: req.body.email });
 
-    if (user) {
-      // Generate JWT token for authenticated user
-      jwt.sign({ user }, jwtKey, { expiresIn: "3d" }, (err, token) => {
-        if (err) {
-          res.send({ message: "Error in token generation" });
-        } else {
-          res.send({ user, auth: token });  // Send user data and token
-        }
-      });
-    } else {
-      res.send({ message: "No user found" });
+    if (!user) {
+      return res.status(401).send({ message: "Invalid email or password" });
     }
+
+    // ✅ Compare plain text password with hashed password in database
+    const isPasswordValid = await bcrypt.compare(req.body.password, user.password);
+
+    if (!isPasswordValid) {
+      return res.status(401).send({ message: "Invalid email or password" });
+    }
+
+    // Password is correct! Create user object without password for token
+    const userWithoutPassword = {
+      _id: user._id,
+      username: user.username,
+      email: user.email
+    };
+
+    // Generate JWT token for authenticated user (expires in 3 days)
+    jwt.sign({ user: userWithoutPassword }, jwtKey, { expiresIn: "3d" }, (err, token) => {
+      if (err) {
+        res.status(500).send({ message: "Error in token generation" });
+      } else {
+        res.send({ user: userWithoutPassword, auth: token });  // Send user data and token
+      }
+    });
   } else {
-    res.send({ message: "email and password are required" });
+    res.status(400).send({ message: "Email and password are required" });
   }
 });
-
-// ==================== PROTECTED ROUTES (Authentication required) ====================
 
 /**
  * Add new product
@@ -100,10 +134,14 @@ app.post('/api/login', async (req, res) => {
  * Body: { name, description, price, category, userId }
  */
 app.post('/api/add-product', verifyToken, async (req, res) => {
-  const { name, description, price, category, userId } = req.body;
-  const product = new Product({ name, description, price, category, userId });
-  let result = await product.save();  // Save product to database
-  res.send(result);
+  try {
+    const { name, description, price, category, userId } = req.body;
+    const product = new Product({ name, description, price, category, userId });
+    let result = await product.save();  // Save product to database
+    res.status(201).send(result);
+  } catch (error) {
+    res.status(500).send({ message: "Failed to add product", error: error.message });
+  }
 });
 
 /**
@@ -113,12 +151,16 @@ app.post('/api/add-product', verifyToken, async (req, res) => {
  * Returns list of all products
  */
 app.get('/api/products', verifyToken, async (req, res) => {
-  const products = await Product.find();  // Fetch all products from database
+  try {
+    const products = await Product.find();  // Fetch all products from database
 
-  if (products.length > 0) {
-    res.send(products);
-  } else {
-    res.send({ message: "No products found" });
+    if (products.length > 0) {
+      res.send(products);
+    } else {
+      res.status(404).send({ message: "No products found" });
+    }
+  } catch (error) {
+    res.status(500).send({ message: "Failed to fetch products", error: error.message });
   }
 });
 
@@ -129,8 +171,17 @@ app.get('/api/products', verifyToken, async (req, res) => {
  * Params: id - Product ID to delete
  */
 app.delete('/api/delete-product/:id', verifyToken, async (req, res) => {
-  const result = await Product.deleteOne({ _id: req.params.id });
-  res.send(result);
+  try {
+    const result = await Product.deleteOne({ _id: req.params.id });
+
+    if (result.deletedCount > 0) {
+      res.send({ message: "Product deleted successfully", result });
+    } else {
+      res.status(404).send({ message: "Product not found" });
+    }
+  } catch (error) {
+    res.status(500).send({ message: "Failed to delete product", error: error.message });
+  }
 });
 
 /**
@@ -140,14 +191,16 @@ app.delete('/api/delete-product/:id', verifyToken, async (req, res) => {
  * Params: id - Product ID to fetch
  */
 app.get('/api/product/:id', verifyToken, async (req, res) => {
-  const result = await Product.findOne({
-    _id: req.params.id
-  });
+  try {
+    const result = await Product.findOne({ _id: req.params.id });
 
-  if (result) {
-    res.send(result);
-  } else {
-    res.send({ message: "No product found" });
+    if (result) {
+      res.send(result);
+    } else {
+      res.status(404).send({ message: "No product found" });
+    }
+  } catch (error) {
+    res.status(500).send({ message: "Failed to fetch product", error: error.message });
   }
 });
 
@@ -209,23 +262,23 @@ app.put('/api/update-product/:id', verifyToken, async (req, res) => {
  * Params: key - Search term (case-insensitive)
  */
 app.get('/api/search/:key', verifyToken, async (req, res) => {
-  // Search using regex for case-insensitive matching on multiple fields
-  let result = await Product.find({
-    "$or": [
-      { name: { $regex: req.params.key, $options: "i" } },        // Search by name
-      { description: { $regex: req.params.key, $options: "i" } }, // Search by description
-      { category: { $regex: req.params.key, $options: "i" } }     // Search by category
-    ]
-  });
-  res.send(result);
+  try {
+    // Search using regex for case-insensitive matching on multiple fields
+    let result = await Product.find({
+      "$or": [
+        { name: { $regex: req.params.key, $options: "i" } },        // Search by name
+        { description: { $regex: req.params.key, $options: "i" } }, // Search by description
+        { category: { $regex: req.params.key, $options: "i" } }     // Search by category
+      ]
+    });
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: "Search failed", error: error.message });
+  }
 });
 
-// ==================== MIDDLEWARE FUNCTIONS ====================
-
-/**
- * JWT Verification Middleware
+/*
  * Verifies the token in Authorization header before allowing access to protected routes
- * Expected header format: "Authorization: Bearer <token>"
  */
 function verifyToken(req, res, next) {
   let token = req.headers['authorization'];  // Get token from Authorization header
@@ -251,8 +304,6 @@ function verifyToken(req, res, next) {
     res.status(403).send({ message: "Token is not provided" });
   }
 }
-
-// ==================== SERVER INITIALIZATION ====================
 
 const PORT = process.env.PORT || 5000;  // Use environment port or default to 5000
 app.listen(PORT, () => {
