@@ -6,6 +6,9 @@ const userSchema = new mongoose.Schema(
     email: { type: String, required: true, unique: true },
     password: { type: String, required: true }
   },
+  // Mongoose automatically creates and manages two fields for every document:
+  //"createdAt":date Auto-added (when created)
+  //"updatedAt":date Auto-updated (when modified)
   { timestamps: true }
 );
 
