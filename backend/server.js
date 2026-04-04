@@ -27,8 +27,6 @@ const app = express();
 app.use(cors());              // Allow cross-origin requests from frontend
 app.use(express.json());      // Parse JSON request bodies
 
-// ==================== PUBLIC ROUTES (No authentication required) ====================
-
 /**
  * Health check / Welcome route
  * GET /
